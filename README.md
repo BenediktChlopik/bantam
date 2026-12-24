@@ -10,8 +10,29 @@ memory layout for your machine.
 | Context | 256K tokens (262144) |
 | Server | OpenAI-compatible API on port 8080 |
 
-> **Status:** these defaults have not been tested on a real GPU. Run a dry run first (see below). UD-IQ3_XXS is a tight
-> fit at 256K on 6 GB; see [PLAN.md](PLAN.md).
+## Status
+
+| Check | Result |
+|---|---|
+| Launcher and download tests (`scripts/test_launcher.sh`, stubbed GPU and downloader) | pass |
+| Engine build with all patches (`build.sh`, CUDA 12.0, Ubuntu 24.04) | builds |
+| Docker image build and Docker Compose run | **not tested** |
+| Model download and inference on a real GPU | **not tested** |
+
+UD-IQ3_XXS is a **tight fit at 256K** on 6 GB. The expert cache is estimated at only about 400 MiB, so speed will likely
+be well below the upstream 256K figures. See [PLAN.md](PLAN.md) for the estimate and the open work.
+
+## Changes compared with upstream
+
+- **Defaults:** UD-IQ3_XXS and a 256K context.
+- **VRAM reserve:** measured at start (occupied memory plus 200 MiB) instead of a fixed 500 MiB.
+- **Downloads:** files are written as `.part` until complete, interrupted downloads resume, and free disk space is
+  checked first.
+- **Errors:** clear messages for a missing driver or engine. A failing memory estimate no longer produces a broken
+  server command.
+- **Build:** fetches only the pinned llama.cpp commit and refuses a source tree that does not match `patches/`.
+- **Docker:** `Dockerfile` with a smaller runtime stage and health check, plus `compose.yaml`.
+- **New:** `--ub`, `Q4_HOST`, `scripts/sweep_1660.sh`, `scripts/test_launcher.sh`.
 
 ## Requirements
 
@@ -71,16 +92,6 @@ sudo docker run --rm --gpus all -v "$PWD/models:/opt/bantam/models" bantam --dry
 
 ### 5. Start the server
 
-With Docker Compose, steps 2, 3 and 5 are:
-
-```bash
-sudo docker compose build
-sudo docker compose run --rm setup
-sudo docker compose up -d bantam
-```
-
-With plain Docker:
-
 ```bash
 sudo docker run -d --name bantam --gpus all --ulimit memlock=-1 \
   -p 127.0.0.1:8080:8080 \
@@ -101,6 +112,17 @@ Stop and remove it with `sudo docker rm -f bantam`.
 
 The server has no API key and is published on localhost only. If you expose it to a network, add one by appending
 `-- --api-key YOUR_KEY` after the image name.
+
+### Docker Compose (instead of steps 2, 3 and 5)
+
+```bash
+sudo docker compose build
+sudo docker compose run --rm setup
+sudo docker compose up -d bantam
+sudo docker compose logs -f bantam
+```
+
+Stop it with `sudo docker compose down`.
 
 ## Install without Docker
 
@@ -139,6 +161,28 @@ occupied at start plus 200 MiB), `Q4_RAM_GIB` (RAM to plan for; set it if you li
 |---|---|
 | `scripts/test_launcher.sh` | tests the launcher and download logic without GPU or network |
 | `scripts/sweep_1660.sh` | compares micro-batch sizes at long context on your card (without Docker) |
+
+## Updating
+
+```bash
+git pull
+./build.sh                      # without Docker
+sudo docker compose up -d --build bantam   # with Docker Compose
+```
+
+If `build.sh` reports that `llama.cpp` does not match `patches/`, delete the `llama.cpp` directory and run it again.
+A tree built by an earlier version of this fork can trigger this once. Downloaded models in `models/` are kept.
+
+## Troubleshooting
+
+| Message | What to do |
+|---|---|
+| `nvidia-smi not found` | install the NVIDIA driver; with Docker, pass `--gpus all` |
+| `engine not built` | run `./build.sh` |
+| `missing ...gguf` | run `scripts/setup_models.sh` with the quant named in the message |
+| `experts do not fit pinned` | use 24 GB RAM or more, or download UD-IQ2_XXS and use `--quality fast` |
+| `context ... does not fit` | close other GPU programs or use a smaller `--ctx` |
+| out of GPU memory while running | set a larger reserve, for example `Q4_DISPLAY_MIB=800` |
 
 ## Performance
 
