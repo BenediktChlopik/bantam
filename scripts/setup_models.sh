@@ -1,6 +1,6 @@
 #!/bin/bash
 # Download + prepare model files for run.sh.
-# usage: scripts/setup_models.sh QUANT [QUANT...]     QUANT = UD-IQ2_XXS UD-IQ2_M UD-Q2_K_XL UD-IQ3_XXS UD-Q3_K_XL UD-IQ4_XS UD-Q4_K_XL mixA mixB
+# usage: scripts/setup_models.sh [QUANT...]   (default: UD-IQ3_XXS)   QUANT = UD-IQ2_XXS UD-IQ2_M UD-Q2_K_XL UD-IQ3_XXS UD-Q3_K_XL UD-IQ4_XS UD-Q4_K_XL mixA mixB
 # - the engram (per-layer token embedding) table is the same 10.7 GiB IQ4_NL file for every quant <= Q4: it is downloaded
 #   once, stamped as split 2/2 and symlinked next to each main file (no --ple needed, one copy on disk)
 # - mixA / mixB are spliced locally from UD-IQ2_XXS + UD-IQ2_M (byte-exact tensors, see progress.md §5.15)
@@ -19,6 +19,7 @@ get() {  # unsloth quant
   [ -f $M/$q/Qwen4-35B-A3B-$q-00001-of-00002.gguf ] || scripts/dl.sh $R $q/Qwen4-35B-A3B-$q-00001-of-00002.gguf $M/$q
   ln -sf ../engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file $M/$q/Qwen4-35B-A3B-$q-00002-of-00002.gguf
 }
+[ $# -gt 0 ] || set -- UD-IQ3_XXS
 for q in "$@"; do
   case $q in
     mixA|mixB)
