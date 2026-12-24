@@ -1,0 +1,30 @@
+# docker compose run --rm setup     download the model (once)
+# docker compose up -d bantam       start the server on http://127.0.0.1:8080
+x-common: &common
+  build: .
+  image: bantam
+  volumes:
+    - ./models:/opt/bantam/models
+
+services:
+  bantam:
+    <<: *common
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    ulimits:
+      memlock: -1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  setup:
+    <<: *common
+    profiles: [setup]
+    entrypoint: ["scripts/setup_models.sh"]
+    healthcheck:
+      disable: true

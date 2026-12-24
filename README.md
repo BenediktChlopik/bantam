@@ -10,7 +10,8 @@ memory layout for your machine.
 | Context | 256K tokens (262144) |
 | Server | OpenAI-compatible API on port 8080 |
 
-> **Status:** these defaults have not been tested on a real GPU. Run a dry run first (see below).
+> **Status:** these defaults have not been tested on a real GPU. Run a dry run first (see below). UD-IQ3_XXS is a tight
+> fit at 256K on 6 GB; see [PLAN.md](PLAN.md).
 
 ## Requirements
 
@@ -70,6 +71,16 @@ sudo docker run --rm --gpus all -v "$PWD/models:/opt/bantam/models" bantam --dry
 
 ### 5. Start the server
 
+With Docker Compose, steps 2, 3 and 5 are:
+
+```bash
+sudo docker compose build
+sudo docker compose run --rm setup
+sudo docker compose up -d bantam
+```
+
+With plain Docker:
+
 ```bash
 sudo docker run -d --name bantam --gpus all --ulimit memlock=-1 \
   -p 127.0.0.1:8080:8080 \
@@ -112,19 +123,28 @@ Options go after `./run.sh`, or after the image name with Docker.
 | `--quality fast` | UD-IQ2_XXS, for 16 GB RAM |
 | `--quant NAME` | a specific quantization |
 | `--prefill-first` | faster prompt processing, slower decoding |
+| `--ub N` | force the micro-batch size |
 | `--port P` | server port inside the machine or container |
 | `--dry-run` | print the memory plan and exit |
 
 Other models must be downloaded first: `scripts/setup_models.sh UD-IQ2_XXS`.
 
-Environment variables (`docker run -e NAME=value`): `Q4_DISPLAY_MIB` (VRAM left for the desktop, default 500, use 0
-on a headless machine), `Q4_RAM_GIB` (RAM to plan for; set it if you limit container memory), `Q4_HOST`, `Q4_MODELS`,
+Environment variables (`docker run -e NAME=value`): `Q4_DISPLAY_MIB` (VRAM not to use; default `auto`, which is what is
+occupied at start plus 200 MiB), `Q4_RAM_GIB` (RAM to plan for; set it if you limit container memory), `Q4_HOST`, `Q4_MODELS`,
 `Q4_BIN`, `Q4_PREFETCH`.
+
+## Tools
+
+| Script | Purpose |
+|---|---|
+| `scripts/test_launcher.sh` | tests the launcher and download logic without GPU or network |
+| `scripts/sweep_1660.sh` | compares micro-batch sizes at long context on your card (without Docker) |
 
 ## Performance
 
 The original author measured UD-IQ3_XXS on a **GTX 1660 SUPER** at **16K** context: 27–30 tokens/s decoding and about
-456 tokens/s prefill. Expect less at 256K, and on a non-SUPER GTX 1660, which has less memory bandwidth. Further
+456 tokens/s prefill. Expect less at 256K (the KV cache is
+then quantized and the expert cache small), and on a non-SUPER GTX 1660, which has less memory bandwidth. Further
 measurements, design and patches are described in the [lab notebook](docs/lab-notebook.md) and in the
 [upstream README](https://github.com/mohamed-rabee3/bantam#readme).
 
