@@ -77,6 +77,40 @@ useful expert cache and throughput drops by roughly half; 512K works but is slow
 73–87 tok/s (an estimated 3.5–4 hours). `--ctx max` therefore selects 256K on 6 GB cards and 64K on 4 GB cards.
 In multi-turn use, previously processed tokens are cached and only new input is prefilled.
 
+### Contexts of 512K and more
+
+Contexts above 256K work with an explicit `--ctx`; `--ctx max` will not select them.
+
+```bash
+./run.sh --ctx 524288 --dry-run   # check the memory plan first
+./run.sh --ctx 524288             # 512K
+```
+
+When the KV cache no longer fits on the GPU, `run.sh` moves it to system RAM (`-nkvo`, quantized to q4_0). Sizes
+between 256K and 1M can be passed the same way, but only 512K and 1M have been tested.
+
+| Context | Hardware | Status |
+|---|---|---|
+| 512K | 6 GB GPU, 32 GB RAM | tested: 125 tok/s prefill, 59 min for 444K tokens, 16 tok/s decode, 3/3 needles retrieved |
+| 1M | 6 GB GPU, 32 GB RAM | loads and runs; the fill was stopped at 463K tokens (73 tok/s and falling, estimated 3.5–4 h in total) |
+| 512K | 6 GB GPU, 16 GB RAM | does not fit: by `run.sh`'s RAM budget there is not enough room for the KV cache next to the pinned experts |
+
+The long fill is paid once per document: in multi-turn use, cached tokens are not prefilled again. See §5.30–5.35 of
+the [lab notebook](docs/lab-notebook.md).
+
+#### Making long contexts faster
+
+None of the following has been benchmarked at 512K.
+
+- **Larger micro-batch.** With the KV cache in RAM, `run.sh` only tries micro-batches of 256 and below. At 256K (KV on
+  the GPU), going from 256 to 1024 raised prefill by 55% and lowered decode by 8%. To try 512 at 512K, give up some
+  expert cache to make room: `./run.sh --ctx 524288 -- -ub 512 --moe-cache-mib 700`.
+- **Headless system.** `Q4_DISPLAY_MIB=0 ./run.sh --ctx 524288` frees the 500 MiB reserved for the display.
+- **Fill once.** `llama-server` can save and restore a slot's cache (`--slot-save-path`), which would avoid reading the
+  same document again after a restart. Not tested with Bantam.
+
+`--prefill-first` is not expected to help here: the RAM fallback chooses its own micro-batch.
+
 ## Design
 
 Qwen4-35B-A3B activates about 3B of its 35B parameters per token, but the active experts change from token to
