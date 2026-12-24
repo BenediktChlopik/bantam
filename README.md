@@ -16,6 +16,12 @@ Decode is measured at 16K context on short prompts. The 4 GB row was measured on
 reserved and the SM count capped at 14, matching a GTX 1650. Memory bandwidth was not reduced, so a real GTX 1650 may
 be somewhat slower. See [Limitations](#limitations).
 
+## Defaults in this fork (GTX 1660, 6 GB)
+
+`./run.sh` uses **UD-IQ3_XXS** with a **256K** context. 24 GB RAM or more is recommended: with less, the experts are
+memory-mapped instead of pinned and decode is much slower. These defaults have not been benchmarked at 256K; the speed
+tables below were measured with other settings on a GTX 1660 SUPER. A non-SUPER GTX 1660 has less memory bandwidth.
+
 ## Requirements
 
 - Linux with an NVIDIA GPU, compute capability 6.1 or newer, 4 GB VRAM minimum
@@ -30,7 +36,7 @@ Tested on Ubuntu with CUDA 12.8 and driver 610. Windows has not been tested.
 ```bash
 git clone https://github.com/mohamed-rabee3/bantam && cd bantam
 ./build.sh                          # clones llama.cpp at the pinned commit, applies patches/, builds
-scripts/setup_models.sh UD-IQ2_XXS  # for 16 GB RAM; use UD-IQ2_M with 24 GB or more
+scripts/setup_models.sh             # UD-IQ3_XXS
 ```
 
 The model files are the unmodified [Unsloth Dynamic GGUF quantizations](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
@@ -39,7 +45,7 @@ The setup script also downloads the 10.7 GB n-gram embedding table shared by all
 ## Usage
 
 ```bash
-./run.sh                    # OpenAI-compatible server on 127.0.0.1:8080, 32K context
+./run.sh                    # OpenAI-compatible server on 127.0.0.1:8080, UD-IQ3_XXS, 256K context
 ./run.sh --ctx max          # largest context that stays fast on this machine
 ./run.sh --ctx 131072       # explicit context length
 ./run.sh --cli              # llama-cli instead of llama-server

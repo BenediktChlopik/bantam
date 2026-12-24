@@ -4,12 +4,13 @@
 # micro-batch so that everything fits, then starts llama-server (OpenAI API) or llama-cli.
 #
 # usage: ./run.sh [--ctx N] [--cli] [--port P] [--quant NAME] [--quality balanced|quality|fast] [--prefill-first] [--dry-run] [-- extra llama args]
-#   --ctx N        context length (default 32768; the KV type is lowered to q8_0/q4_0 automatically for long contexts)
+#   --ctx N        context length (default 262144; the KV type is lowered to q8_0/q4_0 automatically for long contexts)
 #                  --ctx max: the largest *usable* context for this machine: KV cache still on the GPU and a MoE cache
 #                  left and a big micro-batch (256K on 6 GB, 64K on 4 GB; docs/lab-notebook.md §5.35). Larger contexts
 #                  still run (ub 256, then KV in RAM), but prefill and decode drop: 512K = ~1 h cold fill / 16 t/s, 1M = ~4 h.
 #   --quant NAME   force a quant (UD-IQ2_XXS, mixA, mixB, UD-IQ2_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_XL)
-#   --quality      balanced (default: UD-IQ2_M if it fits pinned, else UD-IQ2_XXS) | quality (UD-Q2_K_XL first) | fast (UD-IQ2_XXS)
+#   default quant  UD-IQ3_XXS (GTX 1660 setup); --quality or --quant overrides it
+#   --quality      balanced (UD-IQ2_M if it fits pinned, else UD-IQ2_XXS) | quality (UD-Q2_K_XL first) | fast (UD-IQ2_XXS)
 # env: Q4_MODELS (default ./models/unsloth), Q4_BIN (default ./llama.cpp/build/bin, see build.sh), Q4_DISPLAY_MIB (VRAM kept
 #      free for the desktop, default 500; use 0 on a headless box), Q4_PREFETCH (router look-ahead prefetch k, 0 = off),
 #      Q4_RAM_GIB (RAM to plan for, default: MemTotal; for containers/cgroups)
@@ -18,7 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 MODELS=${Q4_MODELS:-$here/models/unsloth}
 BIN=${Q4_BIN:-$here/llama.cpp/build/bin}
 DISPLAY_MIB=${Q4_DISPLAY_MIB:-500}
-ctx=32768; mode=server; port=8080; quant=""; quality=balanced; dry=0; prefill=0; extra=()
+ctx=262144; mode=server; port=8080; quant=""; quality=""; dry=0; prefill=0; extra=()
 while [ $# -gt 0 ]; do
   case $1 in
     --ctx) ctx=$2; shift 2 ;;
@@ -36,7 +37,7 @@ done
 if [ "$ctx" = max ]; then
   # largest usable context: KV on the GPU (no -nkvo fallback) with a MoE cache left; beyond 256K a 6 GB card needs
   # ub 256 (prefill <= 160 t/s), so the search stops there
-  pass=(); [ -n "$quant" ] && pass+=(--quant "$quant"); pass+=(--quality "$quality"); [ $prefill = 1 ] && pass+=(--prefill-first)
+  pass=(); [ -n "$quant" ] && pass+=(--quant "$quant"); [ -n "$quality" ] && pass+=(--quality "$quality"); [ $prefill = 1 ] && pass+=(--prefill-first)
   for c in 262144 196608 131072 98304 65536 32768 16384; do
     p=$("$here/run.sh" --dry-run --ctx $c "${pass[@]}" 2>/dev/null | grep '^plan' || true)
     [ -n "$p" ] || continue
@@ -55,6 +56,9 @@ cores=$(lscpu -p=core,socket 2>/dev/null | grep -v '^#' | sort -u | wc -l); [ "$
 threads=$(( cores < 8 ? cores : 8 ))
 dev=$(df --output=source "$MODELS" 2>/dev/null | tail -1 | sed -E 's#/dev/##; s#p?[0-9]+$##')
 disk="unknown"; [ -e /sys/block/$dev/queue/rotational ] && { [ "$(cat /sys/block/$dev/queue/rotational)" = 1 ] && disk=HDD || { [[ $dev == nvme* ]] && disk=NVMe || disk=SATA-SSD; }; }
+
+# GTX 1660 default: UD-IQ3_XXS, unless --quant or --quality asks for something else
+[ -z "$quant" ] && [ -z "$quality" ] && quant=UD-IQ3_XXS
 
 # ---------- model table (measured: docs/lab-notebook.md §2.1/§5) ----------
 # name -> routed-expert GiB (what is pinned in host RAM)
@@ -86,6 +90,7 @@ fi
 model=$(model_path $quant)
 [ -f "$model" ] || { echo "missing $model -- run: scripts/setup_models.sh $quant"; exit 1; }
 load=(-lm none); fits $quant || load=()   # pinned experts when they fit, otherwise mmap (+ CPU share of the misses)
+[ ${#load[@]} -gt 0 ] || echo "warning : $quant experts do not fit pinned in ${ram_gib} GiB RAM: using mmap, expect much slower decode (24 GB RAM recommended, or --quality fast)"
 
 # ---------- VRAM plan ----------
 # For each candidate (micro-batch, KV type) in order of preference, llama.cpp itself estimates the GPU memory of the

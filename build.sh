@@ -21,4 +21,4 @@ fi
 cmake -B build -DGGML_CUDA=ON -DGGML_CUDA_FORCE_MMQ=ON -DCMAKE_CUDA_ARCHITECTURES="61-virtual;80-virtual" \
       -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j "$JOBS" --target llama-server llama-cli llama-fit-params
-echo "built: $(pwd)/build/bin — now: scripts/setup_models.sh UD-IQ2_XXS && ./run.sh"
+echo "built: $(pwd)/build/bin — now: scripts/setup_models.sh && ./run.sh"
