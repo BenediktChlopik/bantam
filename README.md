@@ -10,7 +10,17 @@ memory layout for your machine.
 | Context | 256K tokens (262144) |
 | Server | OpenAI-compatible API on port 8080 |
 
-> **Status:** these defaults have not been tested on a real GPU. Run a dry run first (see below).
+> **Status:** these defaults have not been tested on a real GPU. Run a dry run first (see [Quick start](#quick-start-docker)).
+
+## Contents
+
+- [Requirements](#requirements)
+- [Quick start (Docker)](#quick-start-docker)
+- [Install without Docker](#install-without-docker)
+- [Usage](#usage)
+- [Performance](#performance)
+- [Long contexts (512K and more)](#long-contexts-512k-and-more)
+- [Licenses](#licenses)
 
 ## Requirements
 
@@ -18,7 +28,9 @@ memory layout for your machine.
 - 24 GB RAM or more. With less, the experts are memory-mapped instead of pinned and decoding is much slower
 - An SSD with about 30 GB free for the model files, plus space for the Docker image
 
-## Install with Docker (recommended)
+## Quick start (Docker)
+
+Recommended. The steps are: install the container toolkit, build the image, download the model, check the plan, start.
 
 ### 1. Install Docker and the NVIDIA Container Toolkit
 
@@ -102,24 +114,32 @@ scripts/setup_models.sh
 ./run.sh
 ```
 
-## Options
+## Usage
 
-Options go after `./run.sh`, or after the image name with Docker.
+Options go after `./run.sh`, or after the image name with Docker (for example `bantam --ctx 524288 --dry-run`).
 
 | Option | Effect |
 |---|---|
-| `--ctx N` / `--ctx max` | context length |
+| `--ctx N` / `--ctx max` | context length; `max` picks the largest usable context (256K on 6 GB) |
+| `--quant NAME` | use a specific quantization |
 | `--quality fast` | UD-IQ2_XXS, for 16 GB RAM |
-| `--quant NAME` | a specific quantization |
 | `--prefill-first` | faster prompt processing, slower decoding |
 | `--port P` | server port inside the machine or container |
+| `--cli` | run `llama-cli` instead of the server |
 | `--dry-run` | print the memory plan and exit |
 
-Other models must be downloaded first: `scripts/setup_models.sh UD-IQ2_XXS`.
+Other models must be downloaded first, for example `scripts/setup_models.sh UD-IQ2_XXS`.
 
-Environment variables (`docker run -e NAME=value`): `Q4_DISPLAY_MIB` (VRAM left for the desktop, default 500, use 0
-on a headless machine), `Q4_RAM_GIB` (RAM to plan for; set it if you limit container memory), `Q4_HOST`, `Q4_MODELS`,
-`Q4_BIN`, `Q4_PREFETCH`.
+Environment variables (with Docker: `-e NAME=value`):
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `Q4_DISPLAY_MIB` | 500 | VRAM kept free for the desktop; use 0 on a headless machine |
+| `Q4_RAM_GIB` | system RAM | RAM to plan for; set it if you limit container memory |
+| `Q4_HOST` | 127.0.0.1 | server listen address (the Docker image uses 0.0.0.0) |
+| `Q4_MODELS` | `./models/unsloth` | model directory |
+| `Q4_BIN` | `./llama.cpp/build/bin` | llama.cpp binaries |
+| `Q4_PREFETCH` | automatic | router look-ahead prefetch (`k`, 0 disables) |
 
 ## Performance
 
@@ -128,9 +148,9 @@ The original author measured UD-IQ3_XXS on a **GTX 1660 SUPER** at **16K** conte
 measurements, design and patches are described in the [lab notebook](docs/lab-notebook.md) and in the
 [upstream README](https://github.com/mohamed-rabee3/bantam#readme).
 
-## Contexts of 512K and more
+## Long contexts (512K and more)
 
-Contexts above the 256K default work with an explicit `--ctx`; `--ctx max` will not select them.
+Contexts above the 256K default work with an explicit `--ctx`; `--ctx max` does not select them.
 
 ```bash
 ./run.sh --ctx 524288 --dry-run   # check the memory plan first
@@ -140,7 +160,7 @@ Contexts above the 256K default work with an explicit `--ctx`; `--ctx max` will 
 When the KV cache no longer fits on the GPU, `run.sh` moves it to system RAM (`-nkvo`, quantized to q4_0). Sizes
 between 256K and 1M can be passed the same way, but only 512K and 1M have been tested.
 
-The measurements below used UD-IQ2_M, not the default UD-IQ3_XXS (add `--quant UD-IQ2_M` to match them).
+The measurements below used UD-IQ2_M, not the default UD-IQ3_XXS. Add `--quant UD-IQ2_M` to reproduce them.
 
 | Context | Hardware | Status |
 |---|---|---|
@@ -148,16 +168,16 @@ The measurements below used UD-IQ2_M, not the default UD-IQ3_XXS (add `--quant U
 | 1M | 6 GB GPU, 32 GB RAM | loads and runs; the fill was stopped at 463K tokens (73 tok/s and falling, estimated 3.5–4 h in total) |
 | 512K | 6 GB GPU, 16 GB RAM | does not fit: by `run.sh`'s RAM budget there is not enough room for the KV cache next to the pinned experts |
 
-The long fill is paid once per document: in multi-turn use, cached tokens are not prefilled again. With Docker, put the options after the image name. See §5.30–5.35 of
+The long fill is paid once per document: in multi-turn use, cached tokens are not prefilled again. See §5.30–5.35 of
 the [lab notebook](docs/lab-notebook.md).
 
-### Making long contexts faster
+### Ways to speed up long contexts
 
 None of the following has been benchmarked at 512K.
 
-- **Larger micro-batch.** With the KV cache in RAM, `run.sh` only tries micro-batches of 256 and below. With UD-IQ2_XXS at 256K (KV on
-  the GPU), going from 256 to 1024 raised prefill by 55% and lowered decode by 8%. To try 512 at 512K, give up some
-  expert cache to make room: `./run.sh --ctx 524288 -- -ub 512 --moe-cache-mib 700`.
+- **Larger micro-batch.** With the KV cache in RAM, `run.sh` only tries micro-batches of 256 and below. With
+  UD-IQ2_XXS at 256K (KV on the GPU), going from 256 to 1024 raised prefill by 55% and lowered decode by 8%. To try 512
+  at 512K, give up some expert cache to make room: `./run.sh --ctx 524288 -- -ub 512 --moe-cache-mib 700`.
 - **Headless system.** `Q4_DISPLAY_MIB=0 ./run.sh --ctx 524288` frees the 500 MiB reserved for the display.
 - **Fill once.** `llama-server` can save and restore a slot's cache (`--slot-save-path`), which would avoid reading the
   same document again after a restart. Not tested with Bantam.
