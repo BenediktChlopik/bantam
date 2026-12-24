@@ -47,7 +47,7 @@ sudo docker run --rm --gpus all ubuntu nvidia-smi
 ### 2. Build the image
 
 ```bash
-git clone -b gtx1660-iq3-256k https://github.com/BenediktChlopik/bantam
+git clone https://github.com/BenediktChlopik/bantam
 cd bantam
 sudo docker build -t bantam .
 ```
