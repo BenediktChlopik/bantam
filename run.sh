@@ -13,6 +13,7 @@
 #   --quality      balanced (UD-IQ2_M if it fits pinned, else UD-IQ2_XXS) | quality (UD-Q2_K_XL first) | fast (UD-IQ2_XXS)
 # env: Q4_MODELS (default ./models/unsloth), Q4_BIN (default ./llama.cpp/build/bin, see build.sh), Q4_DISPLAY_MIB (VRAM kept
 #      free for the desktop, default 500; use 0 on a headless box), Q4_PREFETCH (router look-ahead prefetch k, 0 = off),
+#      Q4_HOST (server listen address, default 127.0.0.1; the Docker image uses 0.0.0.0),
 #      Q4_RAM_GIB (RAM to plan for, default: MemTotal; for containers/cgroups)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
@@ -164,7 +165,7 @@ echo "hardware: ${vram} MiB VRAM, ${ram_gib} GiB RAM, $cores cores, models on $d
 echo "plan    : $quant ($([ ${#load[@]} -gt 0 ] && echo pinned || echo mmap) experts), ctx $ctx ($kv KV$([ ${#nkvo[@]} -gt 0 ] && echo " in RAM")), MoE cache $cache MiB, ub $ub, $threads threads, prefetch k=$LLAMA_MOE_CACHE_PREFETCH"
 [ ${#nkvo[@]} -gt 0 ] && echo "note    : ctx $ctx keeps the KV cache in RAM: prefill and decode are ~2x slower than at the usable maximum (512K: ~1 h cold fill, 16 t/s); see ./run.sh --ctx max"
 [ "$disk" = HDD ] && echo "warning : models on a hard disk — the 10.7 GiB engram table is read lazily per token; use an SSD"
-if [ $mode = cli ]; then cmd=("$BIN/llama-cli" "${args[@]}"); else cmd=("$BIN/llama-server" "${args[@]}" --host 127.0.0.1 --port $port -np 1); fi
+if [ $mode = cli ]; then cmd=("$BIN/llama-cli" "${args[@]}"); else cmd=("$BIN/llama-server" "${args[@]}" --host ${Q4_HOST:-127.0.0.1} --port $port -np 1); fi
 echo "command : LLAMA_MOE_CACHE_PREFETCH=$LLAMA_MOE_CACHE_PREFETCH${LLAMA_NKVO_KEEP_GPU:+ LLAMA_NKVO_KEEP_GPU=$LLAMA_NKVO_KEEP_GPU} ${cmd[*]}"
 [ $dry = 1 ] && exit 0
 exec "${cmd[@]}"
