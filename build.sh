@@ -1,7 +1,8 @@
 #!/bin/bash
 # build.sh — build the Bantam engine: upstream llama.cpp at a pinned commit + the patches in patches/.
 # usage: ./build.sh [-j N]      needs git, cmake >= 3.18, a C++17 compiler and the CUDA toolkit (12.x tested upstream)
-# env:   LLAMA_REPO (default https://github.com/ggml-org/llama.cpp), BANTAM_CMAKE_ARGS (extra cmake flags)
+# env:   LLAMA_REPO (default https://github.com/ggml-org/llama.cpp), BANTAM_CMAKE_ARGS (extra cmake flags),
+#        BANTAM_PORTABLE=1 (runs on any x86-64 CPU with AVX2, instead of only the CPU type of this machine)
 # Output: llama.cpp/build/bin (run.sh looks there by default).
 set -e
 cd "$(dirname "$0")"
@@ -32,6 +33,7 @@ if [ "$(cat $marker 2>/dev/null)" != "$want" ]; then
   fi
 fi
 
+[ "$BANTAM_PORTABLE" = 1 ] && BANTAM_CMAKE_ARGS="-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON $BANTAM_CMAKE_ARGS"
 # PTX for sm_61 and sm_80 (JIT-compiled once for Pascal/Turing/Ampere+ on first start) and the MMQ kernels:
 # +46% prefill on Turing compared with the cuBLAS path (docs/lab-notebook.md).
 # shellcheck disable=SC2086

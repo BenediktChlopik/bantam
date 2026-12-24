@@ -1,0 +1,499 @@
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 4de6e71..23fccc0 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2003,7 +2003,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_prec_policy(ml);
+ 
+-    ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
++    // with the RAM tier of the MoE cache the experts stay on disk until they are used, so the file is not read into the page cache
++    const char * ram_tier = getenv("LLAMA_MOE_CACHE_RAM_MIB");
++    ml.init_mappings(ram_tier == nullptr || atoll(ram_tier) <= 0, use_mlock ? &pimpl->mlock_mmaps : nullptr);
+     pimpl->mappings.reserve(ml.mappings.size());
+ 
+     // create the backend buffers
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 0e7687e..1c654c3 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -6,10 +6,12 @@
+ #include "llama-model.h"
+ 
+ #include "gguf.h"
++#include "llama-mmap.h"
+ 
+ #include "ggml-cpp.h"
+ 
+ #include <algorithm>
++#include <chrono>
+ #include <condition_variable>
+ #include <mutex>
+ #include <thread>
+@@ -293,6 +295,66 @@ struct moe_cache_lru {
+     }
+ };
+ 
++// RAM tier (LLAMA_MOE_CACHE_RAM_MIB): a bounded pool of pinned host slots between the memory-mapped experts (SSD) and the GPU cache
++// A slot holds all tensors of one expert. Only GPU cache misses are counted as uses, so experts that stay in the GPU cache
++// cool down here and leave their slot to others.
++// victim: the coldest of a few random slots. A colder expert than the victim is not admitted, it is uploaded from the mapping.
++struct moe_ram_tier {
++    static constexpr int n_sample = 32;
++
++    ggml_backend_buffer_ptr buf;
++    uint8_t * base = nullptr;
++    std::vector<size_t> offs; // [n_tensors] offset of each expert tensor in a slot
++    size_t  slot_size = 0;
++    int32_t n_slots   = 0;
++    int32_t n_filled  = 0;
++
++    std::vector<int32_t>  slot_of; // [n_layer*n_expert] -1 if not in RAM
++    std::vector<int32_t>  key_of;  // [n_slots] -1 if empty
++    std::vector<float>    heat;    // [n_layer*n_expert] GPU cache misses, halved periodically
++    std::vector<uint64_t> used_at; // [n_slots] epoch of the last upload from the slot, it may be in flight in the current epoch
++    uint64_t epoch = 1;
++    size_t   n_use = 0;
++    uint32_t rng   = 2463534242u;
++
++    bool enabled() const { return base != nullptr; }
++
++    const uint8_t * data(int32_t slot, size_t ip) const { return base + slot*slot_size + offs[ip]; }
++
++    void use(int32_t key) {
++        heat[key] += 1.0f;
++        if (++n_use >= 16*(size_t) n_slots) {
++            n_use = 0;
++            for (float & h : heat) {
++                h *= 0.5f;
++            }
++        }
++    }
++
++    // a slot for key, -1 if key is not admitted or the sampled slots are in flight
++    int32_t admit(int32_t key) {
++        int32_t s = -1;
++        if (n_filled < n_slots) {
++            s = n_filled++;
++        } else {
++            for (int i = 0; i < n_sample; ++i) {
++                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
++                const int32_t c = rng % n_slots;
++                if (used_at[c] != epoch && (s < 0 || heat[key_of[c]] < heat[key_of[s]])) {
++                    s = c;
++                }
++            }
++            if (s < 0 || heat[key_of[s]] > heat[key]) {
++                return -1;
++            }
++            slot_of[key_of[s]] = -1;
++        }
++        key_of[s]    = key;
++        slot_of[key] = s;
++        return s;
++    }
++};
++
+ using llama_moe_cache_scales = std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_COUNT>;
+ 
+ // gate, up, down or gate_up, down
+@@ -356,6 +418,7 @@ struct llama_moe_cache::impl {
+         int32_t n_slots = 0;
+         moe_cache_lru lru;
+         std::vector<uint8_t> prefetched; // [n_slots] filled by a prefetch and not used yet
++        moe_ram_tier ram;
+     };
+ 
+     struct layer {
+@@ -421,6 +484,22 @@ struct llama_moe_cache::impl {
+     size_t pf_used    = 0; // of these, used before eviction
+     size_t pf_bytes   = 0;
+ 
++    // RAM tier
++    bool    ram_on       = false;
++    int32_t ram_ahead_il = -1;  // last layer of a large batch whose successor was read ahead
++    size_t  ram_hits     = 0;   // GPU cache misses found in RAM
++    size_t  ram_fills    = 0;   // read from the mapping into RAM
++    size_t  ram_bypass   = 0;   // uploaded from the mapping, not admitted
++    size_t  ram_large    = 0;   // expert tensors that large batches read from RAM
++    double  ram_read_ms  = 0.0; // time spent on reads from the mapping during generation
++    std::vector<int32_t> ram_src; // [n_fills] slot of each fill, -1: mapping
++    // readahead of large batches: the reads of the next layer are issued by a thread, because madvise can block on a full queue
++    std::thread ra_worker;
++    std::mutex ra_mutex;
++    std::condition_variable ra_cv;
++    std::vector<llama_memory_range> ra_ranges;
++    bool ra_stop = false;
++
+     float    cpu_share = 0.0f;
+     uint32_t cpu_share_q = 0; // cpu_share in 1/65536, integer so that a simulator can reproduce the rounding
+     int32_t  n_zero    = 0; // zero slots per group
+@@ -810,11 +889,247 @@ struct llama_moe_cache::impl {
+             }
+         }
+ 
++        if (const char * m = getenv("LLAMA_MOE_CACHE_RAM_MIB"); m != nullptr && atoll(m) > 0 && !no_alloc) {
++            init_ram((size_t) atoll(m)*1024*1024);
++        }
++
+         if (const char * k = getenv("LLAMA_MOE_CACHE_PREFETCH"); k != nullptr && atoi(k) > 0 && !no_alloc) {
+             init_prefetch(atoi(k));
+         }
+     }
+ 
++    void init_ram(size_t size) {
++        if (n_zero > 0) {
++            LLAMA_LOG_WARN("%s: the RAM tier needs --moe-cache-cpu-share 0, it is disabled\n", __func__);
++            return;
++        }
++        size_t host_bytes = 0;
++        for (const group & g : groups) {
++            host_bytes += g.n_slots > 0 ? g.host_bytes : 0;
++        }
++        size_t total = 0;
++        size_t n_ram = 0;
++        for (group & g : groups) {
++            if (g.n_slots == 0) {
++                continue;
++            }
++            moe_ram_tier & r = g.ram;
++            const int32_t n_expert = g.ref[0]->ne[2];
++            for (const ggml_tensor * t : g.ref) {
++                r.offs.push_back(r.slot_size);
++                r.slot_size += GGML_PAD(t->nb[2], 64);
++            }
++            const size_t budget = (size_t) ((double) size*g.host_bytes/host_bytes);
++            r.n_slots = (int32_t) std::min<size_t>(budget/r.slot_size, g.layers.size()*n_expert);
++            if (r.n_slots < 2*n_expert_used) {
++                LLAMA_LOG_WARN("%s: the RAM tier is too small, it is disabled\n", __func__);
++                disable_ram();
++                return;
++            }
++            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(devices[g.id].backend));
++            r.buf.reset(ggml_backend_buft_alloc_buffer(buft != nullptr ? buft : ggml_backend_cpu_buffer_type(), r.n_slots*r.slot_size));
++            if (!r.buf) {
++                LLAMA_LOG_WARN("%s: failed to allocate %.2f MiB for the RAM tier, it is disabled\n", __func__, r.n_slots*r.slot_size/1024.0/1024.0);
++                disable_ram();
++                return;
++            }
++            r.base = (uint8_t *) ggml_backend_buffer_get_base(r.buf.get());
++            r.slot_of.assign(layers.size()*n_expert, -1);
++            r.heat.assign(layers.size()*n_expert, 0.0f);
++            r.key_of.assign(r.n_slots, -1);
++            r.used_at.assign(r.n_slots, 0);
++            total += r.n_slots*r.slot_size;
++            n_ram += r.n_slots;
++        }
++        ram_on = total > 0;
++        if (!ram_on) {
++            return;
++        }
++
++        // warm start: the experts that were used most in the last run, then the same number of experts of each layer
++        const auto t0 = std::chrono::steady_clock::now();
++        if (const char * path = getenv("LLAMA_MOE_CACHE_RAM_PROFILE"); path != nullptr && *path != '\0') {
++            if (FILE * f = fopen(path, "r")) {
++                int il;
++                int e;
++                float h;
++                while (fscanf(f, "%d %d %f", &il, &e, &h) == 3) {
++                    if (il < 0 || il >= (int) layers.size() || layers[il].ig < 0) {
++                        continue;
++                    }
++                    moe_ram_tier & r = groups[layers[il].ig].ram;
++                    const int32_t n_expert = groups[layers[il].ig].ref[0]->ne[2];
++                    if (e < 0 || e >= n_expert || r.n_filled == r.n_slots || r.slot_of[il*n_expert + e] >= 0 || !(h > 0.0f && h < 1e6f)) {
++                        continue;
++                    }
++                    r.heat[il*n_expert + e] = h;
++                    read_expert(layers[il], r, r.admit(il*n_expert + e), e);
++                }
++                fclose(f);
++            }
++        }
++        for (group & g : groups) {
++            moe_ram_tier & r = g.ram;
++            if (!r.enabled()) {
++                continue;
++            }
++            const int32_t n_expert = g.ref[0]->ne[2];
++            for (size_t i = 0; i < g.layers.size() && r.n_filled < r.n_slots; ++i) {
++                const int32_t il = g.layers[i];
++                const int32_t n_left = g.layers.size() - i;
++                int32_t n = (r.n_slots - r.n_filled + n_left - 1)/n_left;
++                for (int32_t e = 0; e < n_expert && n > 0; ++e) {
++                    if (r.slot_of[il*n_expert + e] < 0) {
++                        read_expert(layers[il], r, r.admit(il*n_expert + e), e);
++                        n--;
++                    }
++                }
++            }
++        }
++        LLAMA_LOG_INFO("%s: RAM tier: %zu experts, %.2f MiB of %.2f MiB, filled in %.1f s\n", __func__, n_ram, total/1024.0/1024.0, host_bytes/1024.0/1024.0,
++                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++
++        ra_worker = std::thread([this] {
++            std::unique_lock<std::mutex> lock(ra_mutex);
++            while (true) {
++                ra_cv.wait(lock, [this] { return !ra_ranges.empty() || ra_stop; });
++                if (ra_stop) {
++                    break;
++                }
++                llama_memory_ranges mr = std::move(ra_ranges);
++                ra_ranges.clear();
++                lock.unlock();
++                llama_prefetch(std::move(mr));
++                lock.lock();
++            }
++        });
++    }
++
++    void disable_ram() {
++        for (group & g : groups) {
++            g.ram = {};
++        }
++    }
++
++    // copy expert e of layer l from the mapping to a RAM slot
++    static void read_expert(const layer & l, moe_ram_tier & r, int32_t slot, int32_t e) {
++        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++            const size_t n = l.experts[ip]->nb[2];
++            memcpy(r.base + slot*r.slot_size + r.offs[ip], (const uint8_t *) l.experts[ip]->data + e*n, n);
++        }
++    }
++
++    static void add_ranges(const layer & l, int32_t e, llama_memory_ranges & mr) {
++        for (const ggml_tensor * w : l.experts) {
++            mr.push_back({ (const uint8_t *) w->data + e*w->nb[2], w->nb[2] });
++        }
++    }
++
++    // find or read the experts of fl in RAM, sets ram_src
++    void ram_fetch(int32_t il, moe_ram_tier & r, int32_t n_expert, const std::vector<moe_cache_lru::fill> & fl) {
++        const layer & l = layers[il];
++        ram_src.assign(fl.size(), -1);
++        llama_memory_ranges mr;
++        // the slots in RAM are marked first, so that the reads below do not evict them
++        for (size_t i = 0; i < fl.size(); ++i) {
++            const int32_t key = il*n_expert + fl[i].expert;
++            r.use(key);
++            const int32_t s = r.slot_of[key];
++            if (s >= 0) {
++                r.used_at[s] = r.epoch;
++                ram_src[i]   = s;
++                ram_hits++;
++            } else {
++                add_ranges(l, fl[i].expert, mr);
++            }
++        }
++        if (mr.empty()) {
++            return;
++        }
++        const auto t0 = std::chrono::steady_clock::now();
++        llama_prefetch(std::move(mr)); // all reads are issued before the first one is waited for
++        for (size_t i = 0; i < fl.size(); ++i) {
++            if (ram_src[i] >= 0) {
++                continue;
++            }
++            const int32_t s = r.admit(il*n_expert + fl[i].expert);
++            if (s < 0) {
++                ram_bypass++;
++                continue;
++            }
++            read_expert(l, r, s, fl[i].expert);
++            r.used_at[s] = r.epoch;
++            ram_src[i]   = s;
++            ram_fills++;
++        }
++        ram_read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    }
++
++    // a large batch reads layer il: issue the reads of the next layer, so that they overlap with the compute of this one
++    void ram_read_ahead(int32_t il) {
++        if (il == ram_ahead_il) {
++            return;
++        }
++        ram_ahead_il = il;
++        int32_t il_next = il;
++        do {
++            il_next = (il_next + 1) % (int32_t) layers.size();
++        } while (layers[il_next].ig < 0);
++        const layer & l = layers[il_next];
++        const group & g = groups[l.ig];
++        const int32_t n_expert = g.ref[0]->ne[2];
++        llama_memory_ranges mr;
++        for (int32_t e = 0; e < n_expert; ++e) {
++            if (g.ram.slot_of[il_next*n_expert + e] < 0 && g.lru.slot_map[il_next][e] >= g.n_slots) {
++                add_ranges(l, e, mr);
++            }
++        }
++        if (!mr.empty()) {
++            {
++                std::lock_guard<std::mutex> lock(ra_mutex);
++                ra_ranges = std::move(mr);
++            }
++            ra_cv.notify_one();
++        }
++    }
++
++    void save_ram_profile() const {
++        const char * path = getenv("LLAMA_MOE_CACHE_RAM_PROFILE");
++        if (!ram_on || ram_hits + ram_fills == 0 || path == nullptr || *path == '\0') {
++            return;
++        }
++        struct entry { float heat; int32_t il; int32_t e; };
++        std::vector<entry> entries;
++        for (const group & g : groups) {
++            if (!g.ram.enabled()) {
++                continue;
++            }
++            const int32_t n_expert = g.ref[0]->ne[2];
++            for (int32_t il : g.layers) {
++                for (int32_t e = 0; e < n_expert; ++e) {
++                    if (const float h = g.ram.heat[il*n_expert + e]; h > 0.0f) {
++                        entries.push_back({ h, il, e });
++                    }
++                }
++            }
++        }
++        std::sort(entries.begin(), entries.end(), [](const entry & a, const entry & b) { return a.heat > b.heat; });
++        const std::string tmp = std::string(path) + ".tmp";
++        FILE * f = fopen(tmp.c_str(), "w");
++        if (f == nullptr) {
++            LLAMA_LOG_WARN("%s: failed to write %s\n", __func__, path);
++            return;
++        }
++        bool ok = true;
++        for (const entry & en : entries) {
++            ok = fprintf(f, "%d %d %.4f\n", en.il, en.e, (double) en.heat) > 0 && ok;
++        }
++        ok = fclose(f) == 0 && ok;
++        if (!ok || rename(tmp.c_str(), path) != 0) {
++            LLAMA_LOG_WARN("%s: failed to write %s\n", __func__, path);
++        }
++    }
++
+     // the prefetch needs one device, no CPU share and pinned host experts: an async copy from pageable memory blocks the host
+     void init_prefetch(int32_t k) {
+         if (devices.size() != 1 || n_zero > 0) {
+@@ -824,6 +1139,9 @@ struct llama_moe_cache::impl {
+         ggml_backend_dev_t dev = ggml_backend_get_device(devices[0].backend);
+         ggml_backend_buffer_type_t buft_pinned = ggml_backend_dev_host_buffer_type(dev);
+         for (const layer & l : layers) {
++            if (ram_on) {
++                break; // only experts in the pinned RAM slots are prefetched
++            }
+             for (const ggml_tensor * w : l.experts) {
+                 if (buft_pinned == nullptr || w->buffer == nullptr || ggml_backend_buffer_get_type(w->buffer) != buft_pinned) {
+                     LLAMA_LOG_WARN("%s: MoE cache prefetch needs pinned host experts (--no-mmap or -lm none), it is disabled\n", __func__);
+@@ -883,18 +1201,23 @@ struct llama_moe_cache::impl {
+     }
+ 
+     // upload the experts of fills (sorted by expert) of layer l to the banks of group g, returns the bytes
+-    size_t upload(ggml_backend_t be, const layer & l, const group & g, const std::vector<moe_cache_lru::fill> & fl) {
++    size_t upload(ggml_backend_t be, const layer & l, group & g, const std::vector<moe_cache_lru::fill> & fl) {
+         size_t bytes = 0;
++        const bool ram = g.ram.enabled() && !fl.empty();
++        if (ram) {
++            ram_fetch((int32_t) (&l - layers.data()), g.ram, g.lru.n_expert, fl);
++        }
+         for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+             const ggml_tensor * w    = l.experts[ip];
+             ggml_tensor       * bank = g.banks[ip];
+             const size_t expert_size = w->nb[2];
+             for (size_t i = 0; i < fl.size();) {
+                 size_t n = 1;
+-                while (i + n < fl.size() && fl[i + n].expert == fl[i].expert + (int32_t) n && fl[i + n].slot == fl[i].slot + (int32_t) n) {
++                while (!ram && i + n < fl.size() && fl[i + n].expert == fl[i].expert + (int32_t) n && fl[i + n].slot == fl[i].slot + (int32_t) n) {
+                     n++;
+                 }
+-                ggml_backend_tensor_set_async(be, bank, (const uint8_t *) w->data + fl[i].expert*expert_size, fl[i].slot*expert_size, n*expert_size);
++                const uint8_t * src = ram && ram_src[i] >= 0 ? g.ram.data(ram_src[i], ip) : (const uint8_t *) w->data + fl[i].expert*expert_size;
++                ggml_backend_tensor_set_async(be, bank, src, fl[i].slot*expert_size, n*expert_size);
+                 bytes += n*expert_size;
+                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
+                     if (ggml_tensor * scale_bank = g.scale_banks[ip][k]) {
+@@ -920,10 +1243,15 @@ struct llama_moe_cache::impl {
+         std::sort(pred_ids.begin(), pred_ids.end());
+         pred_ids.erase(std::unique(pred_ids.begin(), pred_ids.end()), pred_ids.end());
+         pf_fills.clear();
++        llama_memory_ranges mr;
+         for (int32_t e : pred_ids) {
+             if (e < 0 || e >= lru.n_expert || slots[e] < lru.n_slots) {
+                 continue;
+             }
++            if (gn.ram.enabled() && gn.ram.slot_of[il_next*lru.n_expert + e] < 0) {
++                add_ranges(ln, e, mr); // on the SSD: start the read, but do not make the next layer wait for a guess
++                continue;
++            }
+             const int32_t s = lru.victim(il);
+             if (lru.key_of[s] >= 0) {
+                 lru.slot_map[lru.key_layer(lru.key_of[s])][lru.key_expert(lru.key_of[s])] = lru.empty;
+@@ -941,6 +1269,9 @@ struct llama_moe_cache::impl {
+             gn.prefetched[s] = 1;
+             pf_fills.push_back({ e, s });
+         }
++        if (!mr.empty()) {
++            llama_prefetch(std::move(mr));
++        }
+         if (!pf_fills.empty()) {
+             pf_experts += pf_fills.size();
+             pf_bytes   += upload(prefetch_backend, ln, gn, pf_fills);
+@@ -1002,6 +1333,15 @@ struct llama_moe_cache::impl {
+         if (prefetch_backend != nullptr) {
+             ggml_backend_synchronize(prefetch_backend);
+         }
++        if (ra_worker.joinable()) {
++            {
++                std::lock_guard<std::mutex> lock(ra_mutex);
++                ra_stop = true;
++            }
++            ra_cv.notify_all();
++            ra_worker.join();
++        }
++        save_ram_profile();
+         log_stats();
+         if (prefetch_backend != nullptr) {
+             ggml_backend_free(prefetch_backend);
+@@ -1072,8 +1412,19 @@ struct llama_moe_cache::impl {
+ 
+         // large batches only read the cache, so the experts used in generation stay in it
+         const int32_t * slots = g.lru.slot_map[b.il];
++        if (g.ram.enabled()) {
++            ram_read_ahead(b.il);
++        }
+         if (slots == nullptr || slots[e] >= g.n_slots) {
+-            return 0;
++            const int32_t s = g.ram.enabled() ? g.ram.slot_of[b.il*g.lru.n_expert + e] : -1;
++            if (s < 0) {
++                return 0;
++            }
++            // RAM slots only change in copy(), after it synchronized the backend
++            const size_t expert_size = w->nb[2];
++            ggml_backend_tensor_set_async(backend, dst, g.ram.data(s, b.ip), e*expert_size, expert_size);
++            ram_large++;
++            return 1;
+         }
+         int64_t n = 1;
+         while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
+@@ -1149,6 +1500,8 @@ struct llama_moe_cache::impl {
+             GGML_ASSERT(ggml_is_contiguous(l.pred) && l.pred->type == GGML_TYPE_I32);
+         }
+         ggml_backend_synchronize(backend);
++        g.ram.epoch++; // no upload from RAM is in flight
++        ram_ahead_il = -1;
+ 
+         if (prefetch_backend != nullptr) {
+             for (int32_t e : ids) {
+@@ -1232,6 +1585,11 @@ struct llama_moe_cache::impl {
+             LLAMA_LOG_INFO("llama_moe_cache: prefetch: %zu experts uploaded (%.2f MiB), %zu used before eviction (%.1f%%)\n",
+                 pf_experts, pf_bytes/1024.0/1024.0, pf_used, 100.0*pf_used/pf_experts);
+         }
++        if (ram_on) {
++            const size_t n = ram_hits + ram_fills + ram_bypass;
++            LLAMA_LOG_INFO("llama_moe_cache: RAM tier: hits = %zu, read into RAM = %zu, not admitted = %zu, hit rate = %.2f%%, read time = %.1f ms, large batches: %zu tensors from RAM\n",
++                ram_hits, ram_fills, ram_bypass, n > 0 ? 100.0*ram_hits/n : 0.0, ram_read_ms, ram_large);
++        }
+         log("ubatch  > 8", stats_large);
+         if (stats_copy.hits > 0) {
+             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);

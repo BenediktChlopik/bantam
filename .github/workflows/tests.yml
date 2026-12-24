@@ -1,0 +1,21 @@
+name: tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/test_launcher.sh
+  engine:
+    # patched engine on Mesa's software Vulkan device: correctness only, no speed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libvulkan-dev glslc spirv-headers mesa-vulkan-drivers python3-numpy
+      - run: tests/run_engine_test.sh

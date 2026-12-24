@@ -4,3 +4,4 @@ logs/
 scripts/vram_hog
 __pycache__/
 *.pyc
+.engine-test/

@@ -2,3 +2,5 @@
 llama.cpp
 models
 logs
+.engine-test
+.github

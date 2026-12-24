@@ -3,25 +3,31 @@
 # Detects VRAM / RAM / cores / disk, picks the quant (see docs/lab-notebook.md §6) and sizes the GPU MoE cache, KV cache and
 # micro-batch so that everything fits, then starts llama-server (OpenAI API) or llama-cli.
 #
-# usage: ./run.sh [--ctx N] [--cli] [--port P] [--quant NAME] [--quality balanced|quality|fast] [--prefill-first] [--ub N] [--dry-run] [-- extra llama args]
+# usage: ./run.sh [--ctx N] [--cli] [--port P] [--quant NAME] [--quality balanced|quality|fast] [--prefill-first] [--ub N] [--ram-cache MIB|auto|full|off] [--turbo] [--gpu N] [--no-tune] [--dry-run] [-- extra llama args]
 #   --ctx N        context length (default 262144; the KV type is lowered to q8_0/q4_0 automatically for long contexts)
 #                  --ctx max: the largest *usable* context for this machine: KV cache still on the GPU and a MoE cache
 #                  left and a big micro-batch (256K on 6 GB, 64K on 4 GB; docs/lab-notebook.md §5.35). Larger contexts
 #                  still run (ub 256, then KV in RAM), but prefill and decode drop: 512K = ~1 h cold fill / 16 t/s, 1M = ~4 h.
 #   --ub N         force the micro-batch size (for benchmarking, see scripts/sweep_1660.sh)
+#   --ram-cache    how the experts use RAM (engine patch 06):
+#                    auto (default): a pinned pool of up to half of the experts, the rest stays on the SSD and is loaded on demand
+#                    MIB: pool size; full: all experts pinned in RAM (needs the most RAM); off: memory-mapped without a pool
+#   --turbo        6 instead of 8 experts per token: faster decode, lower quality (docs/lab-notebook.md §5.27)
+#   --gpu N        GPU index as shown by nvidia-smi (default 0)
+#   --no-tune      ignore the micro-batch chosen by scripts/sweep_1660.sh --save
 #   --quant NAME   force a quant (UD-IQ2_XXS, mixA, mixB, UD-IQ2_M, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_XL)
 #   default quant  UD-IQ3_XXS (GTX 1660 setup); --quality or --quant overrides it
 #   --quality      balanced (UD-IQ2_M if it fits pinned, else UD-IQ2_XXS) | quality (UD-Q2_K_XL first) | fast (UD-IQ2_XXS)
 # env: Q4_MODELS (default ./models/unsloth), Q4_BIN (default ./llama.cpp/build/bin, see build.sh), Q4_DISPLAY_MIB (VRAM not
 #      to use, default auto = what is occupied at start + 200 MiB; or a number in MiB), Q4_PREFETCH (router look-ahead prefetch k, 0 = off),
 #      Q4_HOST (server listen address, default 127.0.0.1; the Docker image uses 0.0.0.0),
-#      Q4_RAM_GIB (RAM to plan for, default: MemTotal; for containers/cgroups)
+#      Q4_RAM_GIB (RAM to plan for, default: MemTotal or the container's memory limit), Q4_GPU, Q4_RAM_CACHE (defaults for --gpu, --ram-cache)
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 MODELS=${Q4_MODELS:-$here/models/unsloth}
 BIN=${Q4_BIN:-$here/llama.cpp/build/bin}
 DISPLAY_MIB=${Q4_DISPLAY_MIB:-auto}
-ctx=262144; mode=server; port=8080; quant=""; quality=""; dry=0; prefill=0; force_ub=""; extra=()
+ctx=262144; mode=server; port=8080; quant=""; quality=""; dry=0; prefill=0; force_ub=""; turbo=0; tune=1; gpu=${Q4_GPU:-0}; ram_cache=${Q4_RAM_CACHE:-auto}; extra=()
 while [ $# -gt 0 ]; do
   case $1 in
     --ctx) ctx=$2; shift 2 ;;
@@ -32,15 +38,24 @@ while [ $# -gt 0 ]; do
     --dry-run) dry=1; shift ;;
     --prefill-first) prefill=1; shift ;;
     --ub) force_ub=$2; shift 2 ;;
+    --ram-cache) ram_cache=$2; shift 2 ;;
+    --turbo) turbo=1; shift ;;
+    --gpu) gpu=$2; shift 2 ;;
+    --no-tune) tune=0; shift ;;
     --) shift; extra=("$@"); break ;;
     *) echo "unknown argument $1"; exit 1 ;;
   esac
 done
 
+[[ $ram_cache =~ ^([0-9]+|auto|full|off)$ ]] || { echo "--ram-cache needs a size in MiB, auto, full or off"; exit 1; }
+[[ $gpu =~ ^[0-9]+$ ]] || { echo "--gpu needs an index from nvidia-smi"; exit 1; }
+# the engine must use the GPU that is measured below: number the GPUs like nvidia-smi and show it only this one
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$gpu
+
 if [ "$ctx" = max ]; then
   # largest usable context: KV on the GPU (no -nkvo fallback) with a MoE cache left; beyond 256K a 6 GB card needs
   # ub 256 (prefill <= 160 t/s), so the search stops there
-  pass=(); [ -n "$quant" ] && pass+=(--quant "$quant"); [ -n "$quality" ] && pass+=(--quality "$quality"); [ $prefill = 1 ] && pass+=(--prefill-first); [ -n "$force_ub" ] && pass+=(--ub "$force_ub")
+  pass=(); [ -n "$quant" ] && pass+=(--quant "$quant"); [ -n "$quality" ] && pass+=(--quality "$quality"); [ $prefill = 1 ] && pass+=(--prefill-first); [ -n "$force_ub" ] && pass+=(--ub "$force_ub"); pass+=(--ram-cache "$ram_cache" --gpu "$gpu"); [ $tune = 0 ] && pass+=(--no-tune)
   for c in 262144 196608 131072 98304 65536 32768 16384; do
     p=$("$here/run.sh" --dry-run --ctx $c "${pass[@]}" 2>/dev/null | grep '^plan' || true)
     [ -n "$p" ] || continue
@@ -54,26 +69,34 @@ fi
 
 # ---------- hardware ----------
 command -v nvidia-smi >/dev/null || { echo "nvidia-smi not found: install the NVIDIA driver (Docker: run with --gpus all)" >&2; exit 1; }
-gpu_mem=$(nvidia-smi --query-gpu=memory.total,memory.free --format=csv,noheader,nounits | head -1 | tr -d ',') || true
+gpu_mem=$(nvidia-smi -i "$gpu" --query-gpu=memory.total,memory.free --format=csv,noheader,nounits | head -1 | tr -d ',') || true
 read -r vram vram_free <<< "$gpu_mem"
 [[ $vram =~ ^[0-9]+$ && $vram_free =~ ^[0-9]+$ ]] || { echo "nvidia-smi did not report GPU memory: ${gpu_mem:-no output}" >&2; exit 1; }
 # auto: keep what the desktop and other processes occupy right now, plus a 200 MiB margin
 [ "$DISPLAY_MIB" = auto ] && DISPLAY_MIB=$(( vram - vram_free + 200 ))
 ram_gib=${Q4_RAM_GIB:-$(awk '/MemTotal/{printf "%d", $2/1048576 + 0.5}' /proc/meminfo)}
+if [ -z "$Q4_RAM_GIB" ] && [ -r /sys/fs/cgroup/memory.max ]; then   # container memory limit
+  limit=$(cat /sys/fs/cgroup/memory.max)
+  if [[ $limit =~ ^[0-9]+$ ]] && [ $(( limit / 1073741824 )) -lt "$ram_gib" ]; then ram_gib=$(( limit / 1073741824 )); fi
+fi
 cores=$(lscpu -p=core,socket 2>/dev/null | grep -v '^#' | sort -u | wc -l); [ "$cores" -gt 0 ] || cores=$(nproc)
 threads=$(( cores < 8 ? cores : 8 ))
 dev=$(df --output=source "$MODELS" 2>/dev/null | tail -1 | sed -E 's#/dev/##; s#p?[0-9]+$##')
 disk="unknown"; [ -e /sys/block/$dev/queue/rotational ] && { [ "$(cat /sys/block/$dev/queue/rotational)" = 1 ] && disk=HDD || { [[ $dev == nvme* ]] && disk=NVMe || disk=SATA-SSD; }; }
 
 # GTX 1660 default: UD-IQ3_XXS, unless --quant or --quality asks for something else
-[ -z "$quant" ] && [ -z "$quality" ] && quant=UD-IQ3_XXS
+if [ -z "$quant" ] && [ -z "$quality" ]; then
+  quant=UD-IQ3_XXS
+  # the same experts with a smaller trunk, made by scripts/setup_models.sh UD-IQ3_XXS-lean: more VRAM for the expert cache
+  [ -f "$MODELS/../custom/UD-IQ3_XXS-lean/Qwen4-35B-A3B-UD-IQ3_XXS-lean-00001-of-00002.gguf" ] && quant=UD-IQ3_XXS-lean
+fi
 
 # ---------- model table (measured: docs/lab-notebook.md §2.1/§5) ----------
 # name -> routed-expert GiB (what is pinned in host RAM)
-declare -A EXP=( [UD-IQ2_XXS]=8.67 [mixA]=9.73 [mixB]=10.55 [UD-IQ2_M]=11.61 [UD-Q2_K_XL]=12.36 [UD-IQ3_XXS]=13.20 [UD-Q3_K_XL]=15.03 [UD-IQ4_XS]=16.25 [UD-Q4_K_XL]=19.92 )
+declare -A EXP=( [UD-IQ2_XXS]=8.67 [mixA]=9.73 [mixB]=10.55 [UD-IQ2_M]=11.61 [UD-Q2_K_XL]=12.36 [UD-IQ3_XXS]=13.20 [UD-IQ3_XXS-lean]=13.20 [UD-IQ2_M-lean]=11.61 [UD-Q3_K_XL]=15.03 [UD-IQ4_XS]=16.25 [UD-Q4_K_XL]=19.92 )
 # pinned host experts + ~2.5 GiB (host buffers, CUDA context, engram working set) must fit in RAM - 3.5 GiB (OS/desktop)
 host_budget=$(python3 -c "print($ram_gib - 3.5 - 2.5)")
-model_path() { if [[ $1 == mix* ]]; then echo "$MODELS/../custom/$1/Qwen4-35B-A3B-$1-00001-of-00002.gguf"; else echo "$MODELS/$1/Qwen4-35B-A3B-$1-00001-of-00002.gguf"; fi; }
+model_path() { if [[ $1 == mix* || $1 == *-lean ]]; then echo "$MODELS/../custom/$1/Qwen4-35B-A3B-$1-00001-of-00002.gguf"; else echo "$MODELS/$1/Qwen4-35B-A3B-$1-00001-of-00002.gguf"; fi; }
 fits() { python3 -c "import sys; sys.exit(0 if ${EXP[$1]} <= $host_budget else 1)"; }
 if [ -z "$quant" ]; then
   # task evals cannot separate UD-IQ2_M .. UD-Q4_K_XL from BF16, while bigger experts decode slower (docs/lab-notebook.md §5.9, §5.22):
@@ -98,8 +121,34 @@ fi
 model=$(model_path $quant)
 [ -f "$model" ] || { echo "missing $model -- run: scripts/setup_models.sh $quant"; exit 1; }
 [ -x "$BIN/llama-fit-params" ] || { echo "engine not built: $BIN/llama-fit-params is missing -- run ./build.sh" >&2; exit 1; }
-load=(-lm none); fits $quant || load=()   # pinned experts when they fit, otherwise mmap (+ CPU share of the misses)
-[ ${#load[@]} -gt 0 ] || echo "warning : $quant experts do not fit pinned in ${ram_gib} GiB RAM: using mmap, expect much slower decode (24 GB RAM recommended, or --quality fast)"
+[ -n "${EXP[$quant]}" ] || { echo "unknown quant $quant"; exit 1; }
+
+# ---------- RAM plan ----------
+# full: all experts pinned. Otherwise the file is memory-mapped and a pinned pool of pool_mib holds the experts that the
+# GPU cache misses most; the others are read from the SSD (or from the page cache, if the system has free RAM).
+exp_mib=$(awk "BEGIN{printf \"%d\", ${EXP[$quant]} * 1024}")
+budget_mib=$(awk "BEGIN{printf \"%d\", ($ram_gib - 6) * 1024}")   # RAM - 3.5 GiB (OS/desktop) - 2.5 GiB (engine)
+load=(); pool_mib=0
+case $ram_cache in
+  full) load=(-lm none)
+        fits $quant || { load=(); echo "warning : $quant experts do not fit pinned in ${ram_gib} GiB RAM: using --ram-cache auto"; ram_cache=auto; } ;;
+  off)  ;;
+  auto) ;;
+  *)    pool_mib=$ram_cache
+        [ $pool_mib -gt $exp_mib ] && pool_mib=$exp_mib
+        [ $pool_mib -gt $budget_mib ] && echo "warning : a RAM pool of $pool_mib MiB leaves less than 6 GiB for the system and the engine" ;;
+esac
+if [ $ram_cache = auto ]; then
+  pool_mib=$(( exp_mib / 2 < budget_mib ? exp_mib / 2 : budget_mib ))
+  [ $pool_mib -ge 1024 ] || { pool_mib=0; echo "warning : ${ram_gib} GiB RAM is too little for a useful RAM pool, the experts are only memory-mapped"; }
+fi
+
+# micro-batch measured on this machine by scripts/sweep_1660.sh --save: lines "quant ctx ub"
+tune_file=$MODELS/../tune.txt
+if [ $tune = 1 ] && [ $prefill = 0 ] && [ -z "$force_ub" ] && [ -f "$tune_file" ]; then
+  force_ub=$(awk -v q="$quant" -v c="$ctx" '$1 == q && $2 == c {u=$3} END{print u}' "$tune_file")
+  [ -z "$force_ub" ] || echo "tuned   : micro-batch $force_ub from $tune_file"
+fi
 
 # ---------- VRAM plan ----------
 # For each candidate (micro-batch, KV type) in order of preference, llama.cpp itself estimates the GPU memory of the
@@ -128,7 +177,7 @@ if [ -n "$force_ub" ]; then max_ub=$force_ub; pairs="$force_ub:f16 $force_ub:q8_
 # gave 249 t/s prefill / 24.6 decode, ub 512 / cache 763 208 / 26.0, ub 256 / cache 850 (the old "biggest cache"
 # fallback) 161 / 26.6; on 4 GB at 64K ub 512 / cache 209 gave 220 / 22.1 vs ub 256 / cache 273 168 / 23.7 (§5.35).
 big=$(( max_ub < 1024 ? max_ub : 1024 ))   # 4 GB cards (max ub 512): ub 512 is the big one
-best=""; best_cache=-999999999; half="0 0 -99999"; small=""; pick=""
+best=""; best_cache=-999999999; half="0 0 -99999"; small=""; pick=""; mid="0 0 -999999999"
 for pair in $pairs; do
   ub_try=${pair%%:*}; kv_try=${pair##*:}
   [ $ub_try -gt $max_ub ] && continue
@@ -139,9 +188,13 @@ for pair in $pairs; do
   else
     [ -z "$small" ] && [ $c -ge $target ] && small="$ub_try $kv_try $c"
   fi
+  if [ $ub_try = 512 ] && [ $c -gt ${mid##* } ]; then mid="512 $kv_try $c"; fi
   if [ $c -gt $best_cache ]; then best_cache=$c; best="$ub_try $kv_try $c"; fi
 done
 [ "$half" = "0 0 -99999" ] && half=""
+# last resort is the biggest cache (ub 256). ub 512 with 75% of that cache is the better deal: at 256K, 763 instead of 850 MiB
+# cost 2% decode for 29% more prefill speed (§5.35)
+[ ${mid##* } -ge 150 ] && [ $(( ${mid##* } * 4 )) -ge $(( best_cache * 3 )) ] && best=$mid
 for x in "$pick" "$half" "$small"; do [ -n "$x" ] && { best=$x; break; }; done
 read ub kv cache <<< "$best"
 nkvo=()
@@ -156,8 +209,11 @@ if [ $cache -lt 0 ]; then
     gpu=$(awk '$1 ~ /^CUDA0$/{print $2+$3+$4}' <<< "$out"); host_kv=$(awk '$1 ~ /^Host$/{print $3}' <<< "$out")
     [ -n "$gpu" ] || continue
     c=$(( free - 650 - ub_try / 8 - ctx / 2048 - gpu ))
-    room=$(python3 -c "print(int(($host_budget - ${EXP[$quant]}) * 1024 - ${host_kv:-0}))")
-    if [ $c -ge 0 ] && [ $room -ge 0 ]; then ub=$ub_try; kv=q4_0; cache=$c; nkvo=(-nkvo); break; fi
+    if [ ${#load[@]} -gt 0 ]; then room=$(( budget_mib - exp_mib - ${host_kv:-0} )); else room=$(( budget_mib - ${host_kv:-0} )); fi
+    if [ $c -ge 0 ] && [ $room -ge 0 ]; then ub=$ub_try; kv=q4_0; cache=$c; nkvo=(-nkvo)
+      # the KV cache in RAM comes first, the pool gets what is left
+      [ ${#load[@]} -eq 0 ] && [ $pool_mib -gt $room ] && pool_mib=$room
+      break; fi
   done
   if [ $cache -lt 0 ]; then
     echo "context $ctx does not fit in ${vram} MiB VRAM (or its KV cache in RAM) next to the model; use a smaller --ctx"
@@ -167,19 +223,33 @@ if [ $cache -lt 0 ]; then
   fi
 fi
 [ $cache -lt 150 ] && cache=0
-share=(); [ ${#load[@]} -eq 0 ] && share=(--moe-cache-cpu-share 0.8)
+[ $cache = 0 ] && pool_mib=0   # the pool feeds the GPU cache
+# without a pool the CPU computes most misses of memory-mapped experts (§5.7); with a pool all misses go to the GPU
+share=(); [ ${#load[@]} -eq 0 ] && [ $pool_mib = 0 ] && [ $cache -gt 0 ] && share=(--moe-cache-cpu-share 0.8)
+if [ $pool_mib -gt 0 ]; then
+  export LLAMA_MOE_CACHE_RAM_MIB=$pool_mib LLAMA_MOE_CACHE_RAM_PROFILE=${LLAMA_MOE_CACHE_RAM_PROFILE:-$MODELS/../ram-profile-$quant.txt}
+else
+  unset LLAMA_MOE_CACHE_RAM_MIB
+fi
 # router look-ahead prefetch (engine patch 03, docs/lab-notebook.md §5.21): +5% decode for the bigger quants with pinned experts,
-# neutral for UD-IQ2_XXS (its uploads are small); needs pinned experts (async copies)
-pf=0; [ ${#load[@]} -gt 0 ] && [ $cache -gt 0 ] && [ "$quant" != UD-IQ2_XXS ] && pf=4
+# neutral for UD-IQ2_XXS (its uploads are small). With the RAM pool it also starts SSD reads early.
+pf=0
+if [ $cache -gt 0 ]; then
+  [ $pool_mib -gt 0 ] && pf=4
+  [ ${#load[@]} -gt 0 ] && [ "$quant" != UD-IQ2_XXS ] && pf=4
+fi
 export LLAMA_MOE_CACHE_PREFETCH=${Q4_PREFETCH:-$pf}
+[ $turbo = 1 ] && extra=(--override-kv qwen4exp.expert_used_count=int:6 "${extra[@]}")
+if [ $pool_mib -gt 0 ]; then ram_plan="dynamic experts, RAM pool $pool_mib of $exp_mib MiB"
+elif [ ${#load[@]} -gt 0 ]; then ram_plan="pinned experts"; else ram_plan="mmap experts"; fi
 
 args=(-m "$model" -ngl 99 -cmoe "${load[@]}" "${nkvo[@]}" -fa on -c $ctx -ctk $kv -ctv $kv -b $(( ub > 2048 ? ub : 2048 )) -ub $ub -t $threads --fit off
       --moe-cache-mib $cache "${share[@]}" --jinja "${extra[@]}")
 echo "hardware: ${vram} MiB VRAM (${DISPLAY_MIB} MiB reserved), ${ram_gib} GiB RAM, $cores cores, models on $disk"
-echo "plan    : $quant ($([ ${#load[@]} -gt 0 ] && echo pinned || echo mmap) experts), ctx $ctx ($kv KV$([ ${#nkvo[@]} -gt 0 ] && echo " in RAM")), MoE cache $cache MiB, ub $ub, $threads threads, prefetch k=$LLAMA_MOE_CACHE_PREFETCH"
+echo "plan    : $quant ($ram_plan), ctx $ctx ($kv KV$([ ${#nkvo[@]} -gt 0 ] && echo " in RAM")), MoE cache $cache MiB, ub $ub, $threads threads, prefetch k=$LLAMA_MOE_CACHE_PREFETCH"
 [ ${#nkvo[@]} -gt 0 ] && echo "note    : ctx $ctx keeps the KV cache in RAM: prefill and decode are ~2x slower than at the usable maximum (512K: ~1 h cold fill, 16 t/s); see ./run.sh --ctx max"
 [ "$disk" = HDD ] && echo "warning : models on a hard disk — the 10.7 GiB engram table is read lazily per token; use an SSD"
 if [ $mode = cli ]; then cmd=("$BIN/llama-cli" "${args[@]}"); else cmd=("$BIN/llama-server" "${args[@]}" --host ${Q4_HOST:-127.0.0.1} --port $port -np 1); fi
-echo "command : LLAMA_MOE_CACHE_PREFETCH=$LLAMA_MOE_CACHE_PREFETCH${LLAMA_NKVO_KEEP_GPU:+ LLAMA_NKVO_KEEP_GPU=$LLAMA_NKVO_KEEP_GPU} ${cmd[*]}"
+echo "command : CUDA_VISIBLE_DEVICES=$gpu LLAMA_MOE_CACHE_PREFETCH=$LLAMA_MOE_CACHE_PREFETCH${LLAMA_MOE_CACHE_RAM_MIB:+ LLAMA_MOE_CACHE_RAM_MIB=$LLAMA_MOE_CACHE_RAM_MIB}${LLAMA_NKVO_KEEP_GPU:+ LLAMA_NKVO_KEEP_GPU=$LLAMA_NKVO_KEEP_GPU} ${cmd[*]}"
 [ $dry = 1 ] && exit 0
 exec "${cmd[@]}"
